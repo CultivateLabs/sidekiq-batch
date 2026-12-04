@@ -206,6 +206,29 @@ describe Sidekiq::Batch do
         expect(Sidekiq.redis { |r| r.get("BID-#{bid}-pending") }.to_i).to eq(0)
       end
     end
+
+    context 'when the same job succeeds twice' do
+      before { Sidekiq.redis { |r| r.hset("BID-#{bid}", 'pending', 2) } }
+
+      it 'counts it against pending once' do
+        2.times { Sidekiq::Batch.process_successful_job(bid, jid) }
+        expect(Sidekiq.redis { |r| r.hget("BID-#{bid}", 'pending') }).to eq('1')
+      end
+
+      it 'does not call the callbacks for the second run' do
+        Sidekiq::Batch.process_successful_job(bid, jid)
+        expect(Sidekiq::Batch).not_to receive(:enqueue_callbacks)
+        Sidekiq::Batch.process_successful_job(bid, jid)
+      end
+    end
+
+    context 'when a job that already succeeded fails on a second run' do
+      it 'does not record the failure' do
+        Sidekiq::Batch.process_successful_job(bid, jid)
+        Sidekiq::Batch.process_failed_job(bid, jid)
+        expect(Sidekiq.redis { |r| r.scard("BID-#{bid}-failed") }).to eq(0)
+      end
+    end
   end
 
   describe '#increment_job_queue' do

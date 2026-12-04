@@ -11,6 +11,7 @@ module Sidekiq
     class NoBlockGivenError < StandardError; end
 
     BID_EXPIRE_TTL = 2_592_000
+    SUCCEEDED_JIDS_TTL_AFTER_CLEANUP = 86_400
 
     attr_reader :bid, :description, :callback_queue, :created_at
 
@@ -188,7 +189,10 @@ module Sidekiq
     end
 
     class << self
+      # A re-run of a job that has already succeeded does not undo that success.
       def process_failed_job(bid, jid)
+        return if Sidekiq.redis { |r| r.call("SISMEMBER", "BID-#{bid}-succeeded-jids", jid) } == 1
+
         _, pending, failed, children, complete, parent_bid = Sidekiq.redis do |r|
           r.multi do |pipeline|
             pipeline.sadd("BID-#{bid}-failed", [jid])
@@ -219,11 +223,30 @@ module Sidekiq
         end
       end
 
+      # A job can run to success more than once: a fetcher that re-delivers the jobs of a
+      # crashed worker runs one again after it has finished. Only the first success counts
+      # against pending, or the batch completes while jobs are still outstanding. The jid is
+      # recorded in its own set rather than checked against BID-<bid>-jids, which #jobs only
+      # fills once its block returns, after a fast job can already have finished.
+      COUNT_SUCCESS_ONCE = <<~LUA
+        local counted = redis.call("SADD", KEYS[2], ARGV[1])
+        redis.call("EXPIRE", KEYS[2], ARGV[2])
+        if counted == 1 then
+          redis.call("HINCRBY", KEYS[1], "pending", -1)
+        end
+        return counted
+      LUA
+
       def process_successful_job(bid, jid)
+        counted = Sidekiq.redis do |r|
+          r.call("EVAL", COUNT_SUCCESS_ONCE, 2, "BID-#{bid}", "BID-#{bid}-succeeded-jids", jid, BID_EXPIRE_TTL)
+        end
+        return if counted.zero?
+
         failed, pending, children, complete, success, total, parent_bid = Sidekiq.redis do |r|
           r.multi do |pipeline|
             pipeline.scard("BID-#{bid}-failed")
-            pipeline.hincrby("BID-#{bid}", "pending", -1)
+            pipeline.hincrby("BID-#{bid}", "pending", 0)
             pipeline.hincrby("BID-#{bid}", "children", 0)
             pipeline.scard("BID-#{bid}-complete")
             pipeline.scard("BID-#{bid}-success")
@@ -317,6 +340,9 @@ module Sidekiq
             "BID-#{bid}-complete",
             "BID-#{bid}-jids",
           )
+          # Kept a while past the batch, so a job re-delivered after its batch finished
+          # still counts as done instead of reopening it.
+          r.expire("BID-#{bid}-succeeded-jids", SUCCEEDED_JIDS_TTL_AFTER_CLEANUP)
         end
       end
 
